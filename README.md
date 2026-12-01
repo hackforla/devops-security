@@ -1,6 +1,6 @@
-# DevOps Security | AWS IAM Resources
+# DevOps Security | AWS and Azure Identity Resources
 
-DevOps Security is a code repository used to maintain Hack for L.A.'s AWS Identity Access Management (IAM) resources as code. This includes users, groups, policies, and roles.
+DevOps Security is a code repository used to maintain Hack for L.A.'s identity and access resources as code. On AWS that is Identity and Access Management (IAM): users, groups, policies, and roles. On Azure it is the managed identities other repos' CI logs in with, with their role assignments and Microsoft Graph permissions.
 
 ### Technology used
 

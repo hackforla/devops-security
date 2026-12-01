@@ -49,6 +49,14 @@ jobs:
 
     - name: Terraform Plan
       uses: dflook/terraform-plan@v1
+      # The Azure providers log in themselves with GitHub's OIDC token, as the hand-made
+      # devops-security-tf-plan identity (terraform/azure-ci-bootstrap.md). azure/login
+      # would not help: it signs in the runner's az CLI, which this container can't see.
+      env:
+        ARM_USE_OIDC: "true"
+        ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID_PLAN }}
+        ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+        ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
       with:
         path: terraform
         backend_config_file: terraform/prod.backend.tfvars
