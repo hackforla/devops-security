@@ -35,6 +35,13 @@ jobs:
 
     - name: Terraform Apply
       uses: dflook/terraform-apply@v1
+      # As in terraform-plan.yaml, but as devops-security-tf-apply, which only trusts
+      # refs/heads/main -- so a workflow_dispatch from any other branch can't log in.
+      env:
+        ARM_USE_OIDC: "true"
+        ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID_APPLY }}
+        ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+        ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
       with:
         path: terraform
         backend_config_file: terraform/prod.backend.tfvars
