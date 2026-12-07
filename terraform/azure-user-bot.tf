@@ -305,6 +305,11 @@ resource "azapi_resource" "user_bot_function_app" {
 
   response_export_values = ["properties.defaultHostName"]
 
+  // Azure returns serverFarmId as .../serverfarms/... while azurerm's plan ID says
+  // serverFarms, so without this every plan shows a change and every apply re-sends the
+  // whole site.
+  ignore_casing = true
+
   // Without its storage roles the host cannot start, and the first deploy would fail.
   depends_on = [azurerm_role_assignment.user_bot_function]
 }
