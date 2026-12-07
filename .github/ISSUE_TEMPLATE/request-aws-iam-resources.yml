@@ -1,5 +1,5 @@
-name: 'Request AWS IAM user or service account'
-description: 'Issue for requesting IAM accounts'
+name: 'Request AWS or Azure access'
+description: 'Issue for requesting an AWS IAM user, an Azure (Entra) user, or a service account'
 labels: ['feature: AWS user request','size: 1pt','role: DevOps Engineer', 'complexity: small']
 projects: ['hackforla/73'] # CoP: DevOps: Project Board
 
@@ -9,13 +9,24 @@ body:
       attributes:
         label: Account Name
         description: Provide github handle of new user or service account name (if requesting for a service)
-      validations: 
+      validations:
+        required: true
+    - type: dropdown
+      id: cloud
+      attributes:
+        label: Access needed
+        description: Which cloud you need an account on. Choose both if you are not sure; most projects now run on Azure.
+        multiple: true
+        options:
+          - AWS
+          - Azure
+      validations:
         required: true
     - type: input
       id: slack-member-id
       attributes:
         label: Slack Member ID
-        description: "Your Slack member ID, not your @handle: in Slack, open your profile, click the ⋮ menu, and choose Copy member ID. It looks like U0123456789. We use it to send you your AWS console sign-in details on Slack. Leave blank when requesting a service account."
+        description: "Your Slack member ID, not your @handle. In Slack, click your profile picture, choose Profile, click the ⋮ (More) button, and choose Copy member ID. It starts with U and looks like U0123456789. We use it to send you your sign-in details on Slack. Leave blank when requesting a service account."
         placeholder: U0123456789
       validations:
         required: false
