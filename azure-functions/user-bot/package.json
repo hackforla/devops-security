@@ -1,0 +1,25 @@
+{
+  "name": "azure-user-bot",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Azure Function that gives new Entra users a temporary password. See README.md.",
+  "license": "MIT",
+  "main": "dist/index.js",
+  "scripts": {
+    "build": "esbuild src/index.ts --bundle --platform=node --target=node24 --format=cjs --outfile=dist/index.js --external:@azure/functions-core",
+    "package": "npm run build && rm -rf deploy && mkdir -p deploy/dist && cp host.json package.json deploy/ && cp dist/index.js deploy/dist/",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@azure/functions": "^4.17.1",
+    "@azure/identity": "^4.14.1",
+    "@azure/keyvault-secrets": "^4.12.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.4",
+    "esbuild": "^0.28.2",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  }
+}

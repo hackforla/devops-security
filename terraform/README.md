@@ -20,6 +20,7 @@ Terraform directory structure
   - 📄 [aws-groups-legacy.tf](aws-groups-legacy.tf) - groups that predate the module, declared as bare resources
   - 📄 [aws-users.tf](aws-users.tf) - maintain users here
   - 📄 [aws-users-legacy.tf](aws-users-legacy.tf) - users that predate the module, declared as bare resources
+  - 📄 [azure-user-bot.tf](azure-user-bot.tf) - the Azure user-bot Function that gives new Entra users a temporary password; code in [azure-functions/user-bot](../azure-functions/user-bot/)
   - 📄 [backend.tf](backend.tf) - Terraform and provider version pins, S3 backend and AWS provider
   - 📄 [cloudtrail.tf](cloudtrail.tf) - the account's two CloudTrail trails and their log buckets
   - 📄 [prod.backend.tfvars](prod.backend.tfvars) - backend configuration used by CI
