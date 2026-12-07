@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 
 import { createContextLogger } from "../src/logger";
-import { buildWelcomeMessage, MFA_SETUP_URL, SIGN_IN_URL } from "../src/message";
+import { buildWelcomeMessage, SIGN_IN_URL } from "../src/message";
 import { TEST_PASSWORD, TEST_UPN } from "./helpers";
 
 describe("buildWelcomeMessage", () => {
@@ -11,7 +11,7 @@ describe("buildWelcomeMessage", () => {
     expect(text).toContain(`\`${TEST_UPN}\``);
     expect(text).toContain(`\`${TEST_PASSWORD}\``);
     expect(text).toMatch(/multi-factor/);
-    expect(text).toContain(MFA_SETUP_URL);
+    expect(text).not.toMatch(/aka\.ms|mfasetup/);
     expect(text).toMatch(/replace this password/);
   });
 });

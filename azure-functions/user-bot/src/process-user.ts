@@ -39,12 +39,53 @@ export const sendFailedMarker = (at: Date) => `${MARKER_PREFIX}send-failed:${at.
 // asked with the resend marker.
 export const UNCHANGED_PASSWORD_TOLERANCE_MS = 60_000;
 
+// How long a user the bot has just set a password for is skipped without even reading
+// them. Entra replicates writes, so a read straight after one can still return the
+// user without the marker. Creating a user produces more than one notification, and on
+// 2026-12-07 the second, processed a second after the first, read the user unmarked and
+// tried a second reset (Entra refused it with 409 Directory_ConcurrencyViolation, by
+// luck). The marker remains the durable record; this only covers replication.
+export const RECENTLY_HANDLED_MS = 10 * 60_000;
+
+// Users this instance has just handled. It works because there is only ever one
+// instance processing one message at a time (maximum_instance_count and host.json), so
+// every message for a user reaches the same process. Lost on restart, which is fine:
+// by then the marker has replicated.
+export class RecentlyHandled {
+  private readonly handledAt = new Map<string, number>();
+
+  constructor(
+    private readonly ttlMs: number = RECENTLY_HANDLED_MS,
+    private readonly now: () => number = () => Date.now(),
+  ) {}
+
+  has(userId: string): boolean {
+    this.prune();
+    return this.handledAt.has(userId.toLowerCase());
+  }
+
+  add(userId: string): void {
+    this.prune();
+    this.handledAt.set(userId.toLowerCase(), this.now());
+  }
+
+  private prune(): void {
+    const cutoff = this.now() - this.ttlMs;
+    for (const [id, at] of this.handledAt) {
+      if (at < cutoff) {
+        this.handledAt.delete(id);
+      }
+    }
+  }
+}
+
 export type SkipReason =
   | "user-not-found"
   | "not-managed-by-terraform"
   | "no-slack-id"
   | "invalid-slack-id"
   | "already-handled"
+  | "recently-handled"
   | "password-already-changed";
 
 export type Result =
@@ -59,6 +100,8 @@ export interface Dependencies {
   // failure leaves the user's password as it was.
   getSender: () => Promise<MessageSender>;
   logger: Logger;
+  // Shared across invocations, so it must outlive one processor: see RecentlyHandled.
+  recentlyHandled: RecentlyHandled;
   generatePassword?: () => string;
   now?: () => Date;
 }
@@ -80,7 +123,7 @@ function passwordUnchangedSinceCreation(user: GraphUser): boolean {
 }
 
 export function createUserProcessor(deps: Dependencies) {
-  const { graph, getSender, logger } = deps;
+  const { graph, getSender, logger, recentlyHandled } = deps;
   const generatePassword = deps.generatePassword ?? defaultGeneratePassword;
   const now = deps.now ?? (() => new Date());
 
@@ -90,6 +133,10 @@ export function createUserProcessor(deps: Dependencies) {
   }
 
   return async function processUser(userId: string): Promise<Result> {
+    if (recentlyHandled.has(userId)) {
+      return skip("recently-handled", userId);
+    }
+
     // Errors other than "not found" are thrown, so the queue retries the message.
     let user: GraphUser | null;
     try {
@@ -158,6 +205,10 @@ export function createUserProcessor(deps: Dependencies) {
       });
       throw new Error(`Setting the password failed for ${userId}: ${errorName(error)}`);
     }
+
+    // From here the password has changed, so whatever happens next, this user is done
+    // for now.
+    recentlyHandled.add(userId);
 
     try {
       await sender.send({ slackId, userName: upn, text: buildWelcomeMessage(upn, password) });

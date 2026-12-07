@@ -31,7 +31,8 @@ arrives as `updated`, the same as every later change.
    It then sends one request that sets a 20-character password with
    `forceChangePasswordNextSignIn`, and records `user-bot:sent:<time>` in
    `extensionAttribute1`. Then it DMs the person, at that Slack member ID, the sign-in
-   page, their user name, the temporary password, and a link to set up MFA.
+   page, their user name and the temporary password. Entra makes them set up MFA as part
+   of their first sign-in, so the message only tells them to expect it.
 
    Before any of that, it reads the Slack token (see [The Slack token](#the-slack-token)).
    **If that fails, it stops and the password is not touched**, so a bad token never leaves
@@ -143,6 +144,14 @@ az rest --method patch --url "https://graph.microsoft.com/v1.0/users/<upn>" \
   --headers Content-Type=application/json \
   --body '{"onPremisesExtensionAttributes":{"extensionAttribute1":"user-bot:resend"}}'
 ```
+
+A user the bot has set a password for is then skipped for 10 minutes without even being
+read (`reason: recently-handled`). Creating a user produces more than one notification,
+and Entra's replication means a read straight after the bot's write can still show the
+user unmarked; this stops that read leading to a second reset. It is held in memory,
+which works because only one instance ever processes the queue. So if you set
+`user-bot:resend` on someone the bot handled in the last 10 minutes, wait out the 10
+minutes first, or set it again afterwards.
 
 Other failures are thrown, so the queue retries the message: reading the user, setting the
 password, and reading the Slack token. A token failure happens before the password is
