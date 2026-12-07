@@ -7,7 +7,7 @@ import { FetchGraphClient, GRAPH_SCOPE, OBJECT_ID_PATTERN } from "./graph";
 import { handleLifecycle } from "./lifecycle";
 import { createContextLogger } from "./logger";
 import { handleNotifications } from "./notifications";
-import { createUserProcessor } from "./process-user";
+import { createUserProcessor, RecentlyHandled } from "./process-user";
 import { type Logger, SlackMessageSender } from "./shared";
 import { createSlackTokenLoader, SLACK_TOKEN_SECRET_NAME } from "./slack-token";
 import { createSubscriptionKeeper, subscriptionUrls } from "./subscription";
@@ -52,6 +52,9 @@ const graph = new FetchGraphClient(async () => {
   const token = await credential.getToken(GRAPH_SCOPE);
   return token.token;
 });
+
+// Lives for the whole instance, unlike the per-invocation processor: see RecentlyHandled.
+const recentlyHandled = new RecentlyHandled();
 
 const notificationQueue = output.storageQueue({ queueName: QUEUE_NAME, connection: STORAGE_CONNECTION });
 
@@ -145,6 +148,7 @@ app.storageQueue("process-user", {
       graph,
       getSender: async () => new SlackMessageSender(await loadSlackToken()),
       logger,
+      recentlyHandled,
     });
     await processUser(userId);
   },

@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import { buildWelcomeMessage } from "../src/message";
 import {
   createUserProcessor,
+  RecentlyHandled,
   RESEND_MARKER,
   sendFailedMarker,
   sentMarker,
@@ -22,7 +23,7 @@ import type { GraphUser } from "../src/graph";
 
 const NOW = new Date("2026-12-07T10:00:20Z");
 
-function setup(user: GraphUser | null = newUser(), sendFails = false) {
+function setup(user: GraphUser | null = newUser(), sendFails = false, recentlyHandled = new RecentlyHandled()) {
   const graph = fakeGraph(user);
   const sent: DirectMessage[] = [];
   const sender: MessageSender = {
@@ -39,10 +40,11 @@ function setup(user: GraphUser | null = newUser(), sendFails = false) {
     graph,
     getSender,
     logger,
+    recentlyHandled,
     generatePassword: () => TEST_PASSWORD,
     now: () => NOW,
   };
-  return { process: createUserProcessor(deps), graph, sent, getSender, logger };
+  return { process: createUserProcessor(deps), graph, sent, getSender, logger, deps };
 }
 
 describe("a new user", () => {
@@ -63,15 +65,47 @@ describe("a new user", () => {
     ]);
   });
 
-  it("skips the notification its own reset produces", async () => {
+  it("skips the notification its own reset produces, without reading the user again", async () => {
     const { process, graph, sent } = setup();
+    const getUser = vi.spyOn(graph, "getUser");
 
     await process(TEST_USER_ID);
     const second = await process(TEST_USER_ID);
 
-    expect(second).toEqual({ outcome: "skipped", reason: "already-handled", userId: TEST_USER_ID });
+    expect(second).toEqual({ outcome: "skipped", reason: "recently-handled", userId: TEST_USER_ID });
+    expect(getUser).toHaveBeenCalledTimes(1);
     expect(graph.updates).toHaveLength(1);
     expect(sent).toHaveLength(1);
+  });
+
+  it("skips on the marker once the memory has gone, e.g. after a restart", async () => {
+    const first = setup();
+    await first.process(TEST_USER_ID);
+
+    const restarted = createUserProcessor({ ...first.deps, recentlyHandled: new RecentlyHandled() });
+    expect(await restarted(TEST_USER_ID)).toEqual({ outcome: "skipped", reason: "already-handled", userId: TEST_USER_ID });
+    expect(first.graph.updates).toHaveLength(1);
+  });
+
+  it("does not reset twice when a read straight after its write is stale (Entra replication)", async () => {
+    // Graph keeps returning the user as it was before the bot's write.
+    const { process, graph, sent } = setup();
+    const stale = newUser();
+    graph.getUser = async () => structuredClone(stale);
+
+    await process(TEST_USER_ID);
+    const second = await process(TEST_USER_ID);
+
+    expect(second.outcome).toBe("skipped");
+    expect(graph.updates).toHaveLength(1);
+    expect(sent).toHaveLength(1);
+  });
+
+  it("matches user IDs case-insensitively", async () => {
+    const { process, graph } = setup();
+    await process(TEST_USER_ID);
+    expect((await process(TEST_USER_ID.toUpperCase())).outcome).toBe("skipped");
+    expect(graph.updates).toHaveLength(1);
   });
 
   it("accepts a password change a few seconds after creation", async () => {
@@ -219,5 +253,17 @@ describe("never logs the password", () => {
     }
     expect(s.logger.lines.length).toBeGreaterThan(0);
     expect(s.logger.text()).not.toContain(TEST_PASSWORD);
+  });
+});
+
+describe("RecentlyHandled", () => {
+  it("forgets a user after the TTL", () => {
+    let t = 0;
+    const recent = new RecentlyHandled(1000, () => t);
+    recent.add(TEST_USER_ID);
+    t = 999;
+    expect(recent.has(TEST_USER_ID)).toBe(true);
+    t = 1001;
+    expect(recent.has(TEST_USER_ID)).toBe(false);
   });
 });
