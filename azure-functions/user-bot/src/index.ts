@@ -4,15 +4,18 @@ import { SecretClient } from "@azure/keyvault-secrets";
 
 import { CLIENT_STATE_SECRET_NAME, createClientStateLoader } from "./client-state";
 import { FetchGraphClient, GRAPH_SCOPE, OBJECT_ID_PATTERN } from "./graph";
+import { handleLifecycle } from "./lifecycle";
 import { createContextLogger } from "./logger";
 import { handleNotifications } from "./notifications";
 import { createUserProcessor } from "./process-user";
-import { StubMessageSender } from "./shared";
+import { type Logger, StubMessageSender } from "./shared";
+import { createSubscriptionKeeper, subscriptionUrls } from "./subscription";
 
-// Wires the handlers to Azure Functions. Both settings below are set by
-// terraform/azure-user-bot.tf.
+// Wires the handlers to Azure Functions. The first two settings are set by
+// terraform/azure-user-bot.tf, the third by the platform.
 //   AZURE_CLIENT_ID: the user-assigned identity to get Graph and Key Vault tokens as.
 //   KEY_VAULT_URL: the vault holding graph-client-state.
+//   WEBSITE_HOSTNAME: this app's hostname, for the URLs the Graph subscription names.
 
 // Must match azurerm_storage_queue.user_bot_notifications.
 const QUEUE_NAME = "user-bot-notifications";
@@ -25,14 +28,17 @@ const credential = new ManagedIdentityCredential({ clientId: process.env.AZURE_C
 // Created on first use, not at import, so a missing setting is logged by the invocation
 // that needed it instead of stopping the host from loading the functions at all.
 let secretClient: SecretClient | undefined;
-const loadClientState = createClientStateLoader(async () => {
+const clientState = createClientStateLoader(async () => {
   const vaultUrl = process.env.KEY_VAULT_URL;
   if (!vaultUrl) {
     throw new Error("KEY_VAULT_URL is not set");
   }
   secretClient ??= new SecretClient(vaultUrl, credential);
-  return (await secretClient.getSecret(CLIENT_STATE_SECRET_NAME)).value;
+  const secret = await secretClient.getSecret(CLIENT_STATE_SECRET_NAME);
+  return { value: secret.value, version: secret.properties.version };
 });
+// Notifications are checked against the cached value; see client-state.ts.
+const loadClientState = clientState.load;
 
 const graph = new FetchGraphClient(async () => {
   const token = await credential.getToken(GRAPH_SCOPE);
@@ -40,6 +46,15 @@ const graph = new FetchGraphClient(async () => {
 });
 
 const notificationQueue = output.storageQueue({ queueName: QUEUE_NAME, connection: STORAGE_CONNECTION });
+
+function subscriptionKeeper(logger: Logger) {
+  return createSubscriptionKeeper({
+    graph,
+    loadClientState: clientState.loadFresh,
+    urls: () => subscriptionUrls(process.env.WEBSITE_HOSTNAME),
+    logger,
+  });
+}
 
 // Anonymous: Microsoft Graph cannot send a function key unless it is put in the
 // notification URL, and clientState already proves who sent a notification. A forged
@@ -65,6 +80,37 @@ app.http("notifications", {
       body: result.body,
       headers: result.contentType ? { "Content-Type": result.contentType } : undefined,
     };
+  },
+});
+
+// Events about the subscription itself (see lifecycle.ts). Anonymous for the same reason
+// as notifications.
+app.http("lifecycle", {
+  methods: ["POST"],
+  authLevel: "anonymous",
+  handler: async (request: HttpRequest, context: InvocationContext) => {
+    const logger = createContextLogger(context);
+    const keeper = subscriptionKeeper(logger);
+    const result = await handleLifecycle(
+      { validationToken: request.query.get("validationToken"), body: await request.text() },
+      { loadClientState, renew: keeper.renew, ensure: keeper.ensure, logger },
+    );
+    return {
+      status: result.status,
+      body: result.body,
+      headers: result.contentType ? { "Content-Type": result.contentType } : undefined,
+    };
+  },
+});
+
+// Creates or renews the Graph subscription every 3 hours, on the hour (UTC). A run that
+// fails logs an error and no heartbeat; the heartbeat alert fires after two in a row. Not run at startup: on Flex Consumption that would mean every scale-out. To run it
+// now, see README.md.
+app.timer("renew-subscription", {
+  schedule: "0 0 */3 * * *",
+  runOnStartup: false,
+  handler: async (_timer: unknown, context: InvocationContext) => {
+    await subscriptionKeeper(createContextLogger(context)).ensure();
   },
 });
 

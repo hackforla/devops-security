@@ -6,8 +6,8 @@ and was added in [#243](https://github.com/hackforla/devops-security/issues/243)
 
 Until [#245](https://github.com/hackforla/devops-security/issues/245) connects Slack, it
 hands the message to a stub sender. The stub logs who would have been messaged and
-sends nothing. Until [#244](https://github.com/hackforla/devops-security/issues/244)
-subscribes it to Microsoft Graph, nothing calls it except a test.
+sends nothing. [#244](https://github.com/hackforla/devops-security/issues/244) added the
+Graph subscription that feeds it, and the alert that watches that subscription.
 
 ## When it runs and what it does
 
@@ -35,6 +35,77 @@ arrives as `updated`, the same as every later change.
 Users are processed one at a time: `batchSize` 1 in [host.json](host.json) and
 `maximum_instance_count` 1 on the Function App. Graph has no conditional write, so two
 invocations handling the same user at once could both reset the password.
+
+## The Graph subscription
+
+Graph only sends notifications while a **subscription** exists: resource `users`, change
+type `updated`, pointing at `/api/notifications`, with `clientState` set to the
+`graph-client-state` secret. A subscription on users lasts at most 41,760 minutes (under
+29 days), and Graph gives no warning before it lapses. If it lapses, the bot simply hears
+nothing.
+
+3. **`renew-subscription`** (timer, every 3 hours on the hour, UTC) lists the app's own
+   subscriptions and finds ours by resource and notification URL. It renews it to the
+   maximum, or creates it if there is none. The ID isn't stored anywhere. On success it
+   logs **`Graph subscription is active`**, the heartbeat the alert watches. On failure it
+   logs an error and no heartbeat.
+4. **`lifecycle`** (HTTP, `/api/lifecycle`) receives Graph's events about the subscription
+   itself. For users Graph documents only `reauthorizationRequired`, which the bot answers
+   by renewing. `subscriptionRemoved` (recreate) and `missed` (log an error) are handled
+   in case Graph ever sends them, but nothing depends on them: the timer is what notices a
+   subscription that has gone.
+
+### The alert
+
+`user-bot-graph-subscription-heartbeat`, a log alert on Application Insights `user-bot`,
+checks every hour for a heartbeat in the last 6 hours. If there is none, it emails
+**ops@hackforla.org** through the action group `user-bot-alerts`, and emails again when
+the heartbeat returns. A 6-hour window normally holds two runs, so one late or failed run
+never alerts. Two in a row do, as does a timer that has stopped or a Function App that is
+down.
+
+When it fires, look at the `renew-subscription` errors in Application Insights first:
+
+```kusto
+traces | where operation_Name == "renew-subscription" | order by timestamp desc
+```
+
+### Running the timer now
+
+The timer doesn't run at startup. To run it straight away, for example after a deploy or
+to test a fix, call the Functions admin endpoint with the app's master key:
+
+```bash
+export MSYS_NO_PATHCONV=1
+KEY=$(az functionapp keys list -g user-bot -n hfla-user-bot --query masterKey -o tsv)
+curl -s -o /dev/null -D - -X POST "https://hfla-user-bot.azurewebsites.net/admin/functions/renew-subscription" \
+  -H "x-functions-key: $KEY" -H 'Content-Type: application/json' -d '{}' | head -1
+```
+
+Expect `HTTP/1.1 202 Accepted`, then the heartbeat in the logs. The heartbeat line
+carries the subscription's ID, what the run did (`created`, `renewed` or `recreated`),
+and the new expiry:
+
+```kusto
+traces | where message has "Graph subscription is active" | order by timestamp desc | take 5
+```
+
+### Recreating the subscription
+
+Graph never returns a subscription's `clientState`, so a renewal can't tell whether
+`graph-client-state` has changed. The subscription's URLs therefore carry the secret's
+Key Vault version (`…/api/notifications?secretVersion=<version>`). When the timer finds
+a subscription carrying an older version, it deletes it and creates a new one with the
+current value, and logs `recreated` in the heartbeat. So, **to recreate the subscription
+by hand, set a new value for `graph-client-state`** (README "Hand steps", step 3) and run
+the timer. The same is how you rotate the secret.
+
+Until the timer runs, nothing breaks. Notifications are checked against the value the
+Function cached when it started, which still matches the old subscription. The only
+loss is any notification in the second or two between the delete and the create.
+
+A subscription the timer can't find, for example one created by hand with a different
+notification URL, is never touched. It lapses on its own within 29 days.
 
 ### The marker in `extensionAttribute1`
 
