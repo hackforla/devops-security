@@ -39,6 +39,36 @@ export interface GraphClient {
   updateUser(id: string, update: UserUpdate): Promise<void>;
 }
 
+// The fields of a change notification subscription the bot reads. Graph does not return
+// clientState on a read, so a subscription's secret can only be set, never checked.
+export interface GraphSubscription {
+  id: string;
+  resource: string;
+  changeType: string;
+  notificationUrl: string;
+  lifecycleNotificationUrl?: string | null;
+  expirationDateTime: string;
+}
+
+export interface NewSubscription {
+  resource: string;
+  changeType: string;
+  notificationUrl: string;
+  lifecycleNotificationUrl: string;
+  clientState: string;
+  expirationDateTime: string;
+}
+
+export interface SubscriptionClient {
+  // Every subscription this app has created (app-only calls list only the caller's own).
+  listSubscriptions(): Promise<GraphSubscription[]>;
+  createSubscription(subscription: NewSubscription): Promise<GraphSubscription>;
+  // null when the subscription no longer exists.
+  renewSubscription(id: string, expirationDateTime: string): Promise<GraphSubscription | null>;
+  // Succeeds if the subscription is already gone.
+  deleteSubscription(id: string): Promise<void>;
+}
+
 // Carries the HTTP status and Graph's error code only. Graph's error message is left
 // out: it is free text, and the request it describes contains a password.
 export class GraphRequestError extends Error {
@@ -63,7 +93,7 @@ async function errorCode(response: Response): Promise<string> {
   }
 }
 
-export class FetchGraphClient implements GraphClient {
+export class FetchGraphClient implements GraphClient, SubscriptionClient {
   constructor(
     private readonly getToken: () => Promise<string>,
     private readonly fetchFn: FetchFn = (input, init) => fetch(input, init),
@@ -109,6 +139,66 @@ export class FetchGraphClient implements GraphClient {
       body: JSON.stringify(update),
     });
     if (!response.ok) {
+      throw new GraphRequestError(response.status, await errorCode(response));
+    }
+  }
+
+  async listSubscriptions(): Promise<GraphSubscription[]> {
+    const all: GraphSubscription[] = [];
+    let url: string | undefined = `${GRAPH_BASE_URL}/subscriptions`;
+    while (url) {
+      // Only ever follow links back to Graph itself.
+      if (!url.startsWith(`${GRAPH_BASE_URL}/`)) {
+        throw new GraphRequestError(0, "unexpected-next-link");
+      }
+      const response = await this.request(url, { method: "GET" });
+      if (!response.ok) {
+        throw new GraphRequestError(response.status, await errorCode(response));
+      }
+      const page = (await response.json()) as { value?: GraphSubscription[]; "@odata.nextLink"?: string };
+      all.push(...(page.value ?? []));
+      url = page["@odata.nextLink"];
+    }
+    return all;
+  }
+
+  // The request carries clientState, so the body is never part of an error.
+  async createSubscription(subscription: NewSubscription): Promise<GraphSubscription> {
+    const response = await this.request(`${GRAPH_BASE_URL}/subscriptions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(subscription),
+    });
+    if (!response.ok) {
+      throw new GraphRequestError(response.status, await errorCode(response));
+    }
+    return (await response.json()) as GraphSubscription;
+  }
+
+  async renewSubscription(id: string, expirationDateTime: string): Promise<GraphSubscription | null> {
+    if (!OBJECT_ID_PATTERN.test(id)) {
+      throw new RangeError("not a subscription ID");
+    }
+    const response = await this.request(`${GRAPH_BASE_URL}/subscriptions/${id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ expirationDateTime }),
+    });
+    if (response.status === 404) {
+      return null;
+    }
+    if (!response.ok) {
+      throw new GraphRequestError(response.status, await errorCode(response));
+    }
+    return (await response.json()) as GraphSubscription;
+  }
+
+  async deleteSubscription(id: string): Promise<void> {
+    if (!OBJECT_ID_PATTERN.test(id)) {
+      throw new RangeError("not a subscription ID");
+    }
+    const response = await this.request(`${GRAPH_BASE_URL}/subscriptions/${id}`, { method: "DELETE" });
+    if (!response.ok && response.status !== 404) {
       throw new GraphRequestError(response.status, await errorCode(response));
     }
   }

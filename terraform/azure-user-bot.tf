@@ -326,6 +326,66 @@ resource "azapi_update_resource" "user_bot_basic_publishing" {
 }
 
 // ---------------------------------------------------------------------------
+// Alert: the Graph subscription heartbeat
+// ---------------------------------------------------------------------------
+
+// A Graph subscription on users lapses after under 29 days and Graph sends no warning,
+// so if renewal stops the bot just goes quiet. The renew-subscription function runs every
+// 3 hours and logs "Graph subscription is active" each time it succeeds
+// (HEARTBEAT_MESSAGE in azure-functions/user-bot/src/subscription.ts). This alert fires
+// when none has been logged for 6 hours: two failed runs in a row, a timer that has
+// stopped, or a Function App that is down. A window normally holds two runs, so one late
+// or failed run never alerts. (Azure offers no window between 6 hours and a day.) hackforla/devops-security#244.
+resource "azurerm_monitor_action_group" "user_bot" {
+  count               = local.user_bot_azure
+  name                = "user-bot-alerts"
+  short_name          = "user-bot"
+  resource_group_name = azurerm_resource_group.user_bot[0].name
+  location            = "global"
+  tags                = local.azure_tags
+
+  email_receiver {
+    name                    = "ops"
+    email_address           = "ops@hackforla.org"
+    use_common_alert_schema = true
+  }
+}
+
+resource "azurerm_monitor_scheduled_query_rules_alert_v2" "user_bot_heartbeat" {
+  count               = local.user_bot_azure
+  name                = "user-bot-graph-subscription-heartbeat"
+  display_name        = "Azure user-bot: Graph subscription not renewed"
+  description         = "No \"Graph subscription is active\" line from the user-bot's renew-subscription function in 6 hours. New Entra users will get no temporary password until it is fixed. See azure-functions/user-bot/README.md in hackforla/devops-security."
+  resource_group_name = azurerm_resource_group.user_bot[0].name
+  location            = azurerm_resource_group.user_bot[0].location
+  scopes              = [azurerm_application_insights.user_bot[0].id]
+  severity            = 1
+
+  evaluation_frequency = "PT1H"
+  window_duration      = "PT6H"
+
+  criteria {
+    // Must match HEARTBEAT_MESSAGE. The log line is JSON, so match on the text.
+    query                   = <<-KQL
+      traces
+      | where message has "Graph subscription is active"
+    KQL
+    time_aggregation_method = "Count"
+    operator                = "LessThan"
+    threshold               = 1
+  }
+
+  // Sends a "resolved" email too, once the heartbeat is back.
+  auto_mitigation_enabled = true
+
+  action {
+    action_groups = [azurerm_monitor_action_group.user_bot[0].id]
+  }
+
+  tags = local.azure_tags
+}
+
+// ---------------------------------------------------------------------------
 // Permissions
 // ---------------------------------------------------------------------------
 

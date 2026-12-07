@@ -1,7 +1,6 @@
-import { timingSafeEqual } from "node:crypto";
-
 import { OBJECT_ID_PATTERN } from "./graph";
 import type { Logger } from "./shared";
+import { parseNotifications, sameSecret, validationResponse, type WebhookRequest, type WebhookResponse } from "./webhook";
 
 // Handles what Microsoft Graph posts to the endpoint: the validation request it sends
 // when a subscription is created, and change notifications for users.
@@ -16,16 +15,9 @@ import type { Logger } from "./shared";
 // every later change to them, including the bot's own reset. Telling those apart is the
 // queue function's job (process-user.ts), not this one's.
 
-export interface NotificationRequest {
-  // From the query string. Present only on the validation request.
-  validationToken: string | null;
-  body: string;
-}
+export type NotificationRequest = WebhookRequest;
 
-export interface NotificationResponse {
-  status: number;
-  body?: string;
-  contentType?: string;
+export interface NotificationResponse extends WebhookResponse {
   // One queue message per ID. Empty unless status is 202.
   userIds: string[];
 }
@@ -41,37 +33,20 @@ interface ChangeNotification {
   resourceData?: { id?: unknown } | null;
 }
 
-// Constant time, so the response time does not reveal how much of a guess was right.
-function sameSecret(received: unknown, expected: string): boolean {
-  if (typeof received !== "string") {
-    return false;
-  }
-  const a = Buffer.from(received, "utf8");
-  const b = Buffer.from(expected, "utf8");
-  return a.length === b.length && timingSafeEqual(a, b);
-}
-
 export async function handleNotifications(
   request: NotificationRequest,
   deps: NotificationDependencies,
 ): Promise<NotificationResponse> {
   const { logger } = deps;
 
-  // Graph sends this once, when the subscription is created or renewed, and expects the
-  // token back as plain text within 10 seconds. It carries no clientState.
-  if (request.validationToken !== null) {
+  const validation = validationResponse(request);
+  if (validation) {
     logger.info("Answered a subscription validation request");
-    return { status: 200, body: request.validationToken, contentType: "text/plain", userIds: [] };
+    return { ...validation, userIds: [] };
   }
 
-  let notifications: ChangeNotification[];
-  try {
-    const parsed = JSON.parse(request.body) as { value?: unknown };
-    if (!Array.isArray(parsed.value)) {
-      throw new TypeError("no value array");
-    }
-    notifications = parsed.value as ChangeNotification[];
-  } catch {
+  const notifications = parseNotifications<ChangeNotification>(request.body);
+  if (notifications === null) {
     logger.warn("Rejected a request that is not a change notification");
     return { status: 400, userIds: [] };
   }
