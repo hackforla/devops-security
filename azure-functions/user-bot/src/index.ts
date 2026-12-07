@@ -8,13 +8,14 @@ import { handleLifecycle } from "./lifecycle";
 import { createContextLogger } from "./logger";
 import { handleNotifications } from "./notifications";
 import { createUserProcessor } from "./process-user";
-import { type Logger, StubMessageSender } from "./shared";
+import { type Logger, SlackMessageSender } from "./shared";
+import { createSlackTokenLoader, SLACK_TOKEN_SECRET_NAME } from "./slack-token";
 import { createSubscriptionKeeper, subscriptionUrls } from "./subscription";
 
 // Wires the handlers to Azure Functions. The first two settings are set by
 // terraform/azure-user-bot.tf, the third by the platform.
 //   AZURE_CLIENT_ID: the user-assigned identity to get Graph and Key Vault tokens as.
-//   KEY_VAULT_URL: the vault holding graph-client-state.
+//   KEY_VAULT_URL: the vault holding graph-client-state and slack-bot-token.
 //   WEBSITE_HOSTNAME: this app's hostname, for the URLs the Graph subscription names.
 
 // Must match azurerm_storage_queue.user_bot_notifications.
@@ -28,17 +29,24 @@ const credential = new ManagedIdentityCredential({ clientId: process.env.AZURE_C
 // Created on first use, not at import, so a missing setting is logged by the invocation
 // that needed it instead of stopping the host from loading the functions at all.
 let secretClient: SecretClient | undefined;
-const clientState = createClientStateLoader(async () => {
+function vault(): SecretClient {
   const vaultUrl = process.env.KEY_VAULT_URL;
   if (!vaultUrl) {
     throw new Error("KEY_VAULT_URL is not set");
   }
   secretClient ??= new SecretClient(vaultUrl, credential);
-  const secret = await secretClient.getSecret(CLIENT_STATE_SECRET_NAME);
+  return secretClient;
+}
+
+const clientState = createClientStateLoader(async () => {
+  const secret = await vault().getSecret(CLIENT_STATE_SECRET_NAME);
   return { value: secret.value, version: secret.properties.version };
 });
 // Notifications are checked against the cached value; see client-state.ts.
 const loadClientState = clientState.load;
+
+// Read before any password is touched: see getSender in process-user.ts.
+const loadSlackToken = createSlackTokenLoader(async () => (await vault().getSecret(SLACK_TOKEN_SECRET_NAME)).value);
 
 const graph = new FetchGraphClient(async () => {
   const token = await credential.getToken(GRAPH_SCOPE);
@@ -104,7 +112,8 @@ app.http("lifecycle", {
 });
 
 // Creates or renews the Graph subscription every 3 hours, on the hour (UTC). A run that
-// fails logs an error and no heartbeat; the heartbeat alert fires after two in a row. Not run at startup: on Flex Consumption that would mean every scale-out. To run it
+// fails logs an error and no heartbeat; the heartbeat alert fires after two in a row.
+// Not run at startup: on Flex Consumption that would mean every scale-out. To run it
 // now, see README.md.
 app.timer("renew-subscription", {
   schedule: "0 0 */3 * * *",
@@ -130,10 +139,11 @@ app.storageQueue("process-user", {
       return;
     }
 
-    // The stub until hackforla/devops-security#245 connects Slack.
+    // A missing or bad token makes getSender throw before the password is touched, and
+    // the queue retries the message (README.md, "The Slack token").
     const processUser = createUserProcessor({
       graph,
-      getSender: async () => new StubMessageSender(logger),
+      getSender: async () => new SlackMessageSender(await loadSlackToken()),
       logger,
     });
     await processUser(userId);

@@ -13,6 +13,7 @@ on:
       - 'lambda/user-bot/src/logger.ts'
       - 'lambda/user-bot/src/senders/types.ts'
       - 'lambda/user-bot/src/senders/stub.ts'
+      - 'lambda/user-bot/src/senders/slack.ts'
       - '.github/workflows/azure-user-bot-test.yml'
 
 # No Azure credentials: the tests fake every Graph, Key Vault and Slack call.

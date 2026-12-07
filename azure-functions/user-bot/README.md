@@ -4,10 +4,10 @@ An Azure Function that gives a new team member's Entra account a temporary passw
 is the Azure counterpart of the [AWS user-bot Lambda](../../lambda/user-bot/README.md),
 and was added in [#243](https://github.com/hackforla/devops-security/issues/243).
 
-Until [#245](https://github.com/hackforla/devops-security/issues/245) connects Slack, it
-hands the message to a stub sender. The stub logs who would have been messaged and
-sends nothing. [#244](https://github.com/hackforla/devops-security/issues/244) added the
-Graph subscription that feeds it, and the alert that watches that subscription.
+It DMs the person their sign-in details on Slack, as the same Slack app the AWS bot uses
+([#245](https://github.com/hackforla/devops-security/issues/245)).
+[#244](https://github.com/hackforla/devops-security/issues/244) added the Graph
+subscription that feeds it, and the alert that watches that subscription.
 
 ## When it runs and what it does
 
@@ -30,7 +30,12 @@ arrives as `updated`, the same as every later change.
 
    It then sends one request that sets a 20-character password with
    `forceChangePasswordNextSignIn`, and records `user-bot:sent:<time>` in
-   `extensionAttribute1`. Then it hands the message to the sender.
+   `extensionAttribute1`. Then it DMs the person, at that Slack member ID, the sign-in
+   page, their user name, the temporary password, and a link to set up MFA.
+
+   Before any of that, it reads the Slack token (see [The Slack token](#the-slack-token)).
+   **If that fails, it stops and the password is not touched**, so a bad token never leaves
+   someone with a password nobody received.
 
 Users are processed one at a time: `batchSize` 1 in [host.json](host.json) and
 `maximum_instance_count` 1 on the Function App. Graph has no conditional write, so two
@@ -140,9 +145,44 @@ az rest --method patch --url "https://graph.microsoft.com/v1.0/users/<upn>" \
 ```
 
 Other failures are thrown, so the queue retries the message: reading the user, setting the
-password, and getting a sender, which from #245 means reading the Slack token. A sender
-failure happens before the password is touched. After 5 attempts, one minute apart, the
-message moves to `user-bot-notifications-poison`.
+password, and reading the Slack token. A token failure happens before the password is
+touched. After 5 attempts, one minute apart, the message moves to
+`user-bot-notifications-poison`, and the user is not tried again by itself: once the
+cause is fixed, set `user-bot:resend` on them as above.
+
+## The Slack token
+
+The bot posts as the **same Slack app as the AWS user-bot**, with the same bot token
+(`xoxb-…`), so the DMs come from one sender either way. The app needs the `chat:write` bot
+scope and its Messages tab turned on; the [AWS bot's README](../../lambda/user-bot/README.md#the-slack-token)
+covers the app. Reusing it was decided on #245, over a second Slack app, which would need a
+Slack workspace admin to create and install.
+
+The token is the secret **`slack-bot-token`** in Key Vault `hfla-user-bot`, set by hand, so
+it never appears in Terraform state or git. The Function reads it on the first new user
+after it starts and keeps it. A failed read isn't kept, so the next new user tries again.
+
+**There are two copies of the token**: this one, and the SSM parameter
+`/user-bot/slack-bot-token` (us-east-1) the AWS bot reads. **Rotate both together.** To set
+or rotate this copy from the SSM one, without the token appearing on screen or in shell
+history (Git Bash; needs Key Vault Secrets Officer on the vault, which Subscription Owner
+doesn't give, so grant it to yourself first and remove it afterwards):
+
+```bash
+T=$(mktemp); chmod 600 "$T"
+MSYS_NO_PATHCONV=1 aws ssm get-parameter --region us-east-1 --name /user-bot/slack-bot-token \
+  --with-decryption --query Parameter.Value --output text > "$T"
+az keyvault secret set --vault-name hfla-user-bot -n slack-bot-token --file "$(cygpath -m "$T")" --encoding utf-8 --query name -o tsv
+rm -f "$T"
+```
+
+The Function keeps the token for the life of an instance, so a rotated token is picked up
+when the instance is next recycled. To pick it up at once, restart the app:
+`az functionapp restart -g user-bot -n hfla-user-bot`.
+
+If the token is missing, unreadable, or not a bot token (anything not starting `xoxb-`),
+every user the bot would act on is **refused**: the password is left unchanged, an error
+naming the secret (never its value) is logged, and the queue retries as above.
 
 ## Permissions
 
@@ -153,7 +193,7 @@ The Function runs as the user-assigned identity `user-bot`:
 | Microsoft Graph | `User.ReadWrite.All` (application) | read users; set the password and the marker in one request |
 | Entra directory role | **User Administrator**, tenant-wide | Graph refuses an app-only password reset without it. Assigned by hand (below). |
 | Storage account `hflauserbot` | Storage Blob Data Owner, Storage Queue Data Contributor | the Functions host's own storage, the deployment package, the queue |
-| Key Vault `hfla-user-bot` | Key Vault Secrets User | reads `graph-client-state` |
+| Key Vault `hfla-user-bot` | Key Vault Secrets User | reads `graph-client-state` and `slack-bot-token` |
 | Application Insights `user-bot` | Monitoring Metrics Publisher | sends logs; it accepts only Entra-authenticated telemetry |
 
 The Function App must have **no** plain `AzureWebJobsStorage` app setting, only the
@@ -174,7 +214,7 @@ and holds Website Contributor on the Function App alone.
 
 ## Hand steps
 
-Four things are done by hand, because neither CI identity can do them. Run in Git Bash
+Five things are done by hand, because neither CI identity can do them. Run in Git Bash
 with `export MSYS_NO_PATHCONV=1`.
 
 1. **Before the first apply, register the resource providers.** The plan identity is
@@ -203,8 +243,8 @@ with `export MSYS_NO_PATHCONV=1`.
    az keyvault secret set --vault-name hfla-user-bot -n graph-client-state --value "$(openssl rand -hex 32)" --query id
    ```
 
-   Changing it later breaks the Graph subscription until that is recreated with the new
-   value (#244).
+   Changing it later makes the next `renew-subscription` run recreate the subscription
+   with the new value (see [Recreating the subscription](#recreating-the-subscription)).
 
 4. **Set the deploy workflow's variable**, from Terraform's
    `azure_user_bot_deploy_client_id` output. Then run the deploy workflow once from `main`
@@ -213,6 +253,9 @@ with `export MSYS_NO_PATHCONV=1`.
    ```bash
    gh variable set AZURE_CLIENT_ID_USER_BOT_DEPLOY -R hackforla/devops-security --body "<client id>"
    ```
+
+5. **Set the `slack-bot-token` secret**, as in [The Slack token](#the-slack-token). Until it
+   is set, every new user is refused and their password is left alone.
 
 ## Testing
 
@@ -225,10 +268,11 @@ npm ci && npm run typecheck && npm test && npm run package
 They need Node 24 (`.nvmrc`). They also cover the rule the Lambda's tests cover: the
 password must never appear in a log line, on any path.
 
-### End to end, before #244
+### End to end
 
-Create a throwaway user the way #242's Terraform will, using your own Slack member ID.
-Then post a hand-built notification for it:
+Create a throwaway user the way #242's Terraform will, using **your own** Slack member ID
+(Slack profile > ⋮ > Copy member ID). Graph notifies the bot by itself; there is nothing
+else to trigger.
 
 ```bash
 UPN=user-bot-test@civictechstructure.onmicrosoft.com
@@ -236,24 +280,22 @@ ID=$(az ad user create --display-name "user-bot test" --user-principal-name $UPN
   --password "$(openssl rand -base64 24)" --query id -o tsv)
 az rest --method patch --url "https://graph.microsoft.com/v1.0/users/$ID" --headers Content-Type=application/json \
   --body '{"employeeType":"hfla-terraform","employeeId":"<your Slack member ID>"}'
-
-STATE=$(az keyvault secret show --vault-name hfla-user-bot -n graph-client-state --query value -o tsv)
-curl -s -o /dev/null -w '%{http_code}\n' -X POST "https://<host>/api/notifications" \
-  -H 'Content-Type: application/json' \
-  -d "{\"value\":[{\"changeType\":\"updated\",\"clientState\":\"$STATE\",\"resourceData\":{\"id\":\"$ID\"}}]}"
 ```
 
-Expect `202`. Then expect, in Application Insights (`traces`, resource `user-bot`):
+Expect, within a few minutes:
 
-- one line `Temporary password set and message handed to the sender` with no password in it;
+- a Slack DM from the bot with the sign-in page, `user-bot-test@…` and a temporary password;
 - `extensionAttribute1` reading `user-bot:sent:…`;
-- a second identical `curl` logging `Skipping … already-handled`;
-- signing in as the user asking for a new password.
+- in Application Insights (`traces`, resource `user-bot`), `Temporary password set and
+  message handed to the sender`, with no password in any line;
+- signing in with that password, in a private window, asking for a new one.
 
-Delete the user afterwards: `az ad user delete --id $ID`.
+Then delete the user, and purge it from the recycle bin:
 
-`curl -w` fails in some Git Bash installs with `curl: (43)`. Drop `-o /dev/null -w …` and
-check the logs instead.
+```bash
+az ad user delete --id $ID
+az rest --method delete --url "https://graph.microsoft.com/v1.0/directory/deletedItems/$ID"
+```
 
 ## Logs
 

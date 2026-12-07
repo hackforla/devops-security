@@ -14,6 +14,7 @@ on:
       - 'lambda/user-bot/src/logger.ts'
       - 'lambda/user-bot/src/senders/types.ts'
       - 'lambda/user-bot/src/senders/stub.ts'
+      - 'lambda/user-bot/src/senders/slack.ts'
       - '.github/workflows/azure-user-bot-deploy.yml'
   # Recovery path: redeploy without a new commit, e.g. after a failed run, or the first
   # deploy after Terraform creates the Function App. The deploy identity only trusts
