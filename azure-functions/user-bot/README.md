@@ -83,6 +83,14 @@ The Function runs as the user-assigned identity `user-bot`:
 | Entra directory role | **User Administrator**, tenant-wide | Graph refuses an app-only password reset without it. Assigned by hand (below). |
 | Storage account `hflauserbot` | Storage Blob Data Owner, Storage Queue Data Contributor | the Functions host's own storage, the deployment package, the queue |
 | Key Vault `hfla-user-bot` | Key Vault Secrets User | reads `graph-client-state` |
+| Application Insights `user-bot` | Monitoring Metrics Publisher | sends logs; it accepts only Entra-authenticated telemetry |
+
+The Function App must have **no** plain `AzureWebJobsStorage` app setting, only the
+`AzureWebJobsStorage__*` ones. If one appears, the host signs storage requests with a key
+the account refuses, and reports `Unable to access AzureWebJobsStorage`. That's why
+Terraform builds the app with `azapi` rather than azurerm's Flex Consumption resource,
+which always adds one; the comment on the resource in `terraform/azure-user-bot.tf`
+explains.
 
 **Neither Graph permission is scoped to the bot's own users.** User Administrator can
 reset the password of any non-admin user in the tenant. The check in code

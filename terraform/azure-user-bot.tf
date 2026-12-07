@@ -32,15 +32,19 @@ locals {
   // hand-made CI identities in azure-ci-bootstrap.md.
   devops_security_repo_ids = "claims['repository_id'] eq '744797221' and claims['repository_owner_id'] eq '11635254'"
 
-  // Roles the Function's identity holds on its own storage account and vault.
+  // Roles the Function's identity holds on its own storage account, vault and
+  // Application Insights.
   //   Storage Blob Data Owner: the Functions host keeps its leases and keys in blobs,
   //     and reads the deployment package.
   //   Storage Queue Data Contributor: the notifications queue, both ends.
   //   Key Vault Secrets User: reads graph-client-state (and, from #245, the Slack token).
+  //   Monitoring Metrics Publisher: sends logs to Application Insights, which accepts
+  //     only Entra-authenticated telemetry (local_authentication_enabled = false).
   user_bot_function_roles = local.azure_enabled ? {
     "blob-data-owner"        = { scope = "storage", role = "Storage Blob Data Owner" }
     "queue-data-contributor" = { scope = "storage", role = "Storage Queue Data Contributor" }
     "kv-secrets-user"        = { scope = "vault", role = "Key Vault Secrets User" }
+    "metrics-publisher"      = { scope = "insights", role = "Monitoring Metrics Publisher" }
   } : {}
 }
 
@@ -162,7 +166,10 @@ resource "azurerm_application_insights" "user_bot" {
   location            = azurerm_resource_group.user_bot[0].location
   application_type    = "Node.JS"
   workspace_id        = azurerm_log_analytics_workspace.user_bot[0].id
-  tags                = local.azure_tags
+  // Only Entra-authenticated telemetry is accepted, so the connection string, which is
+  // in the Function App's settings and in plans, cannot be used to write to it.
+  local_authentication_enabled = false
+  tags                         = local.azure_tags
 }
 
 // ---------------------------------------------------------------------------
@@ -202,58 +209,120 @@ resource "azurerm_service_plan" "user_bot" {
   tags                = local.azure_tags
 }
 
-resource "azurerm_function_app_flex_consumption" "user_bot" {
-  count               = local.user_bot_azure
-  name                = "hfla-user-bot"
-  resource_group_name = azurerm_resource_group.user_bot[0].name
-  location            = azurerm_resource_group.user_bot[0].location
-  service_plan_id     = azurerm_service_plan.user_bot[0].id
+// Built with azapi, not azurerm_function_app_flex_consumption. That resource always
+// writes an AzureWebJobsStorage app setting holding a key-based connection string --
+// with an empty key, here, since shared keys are off -- even when storage is reached
+// through an identity. The Functions host prefers that setting over the
+// AzureWebJobsStorage__* ones below, so every storage call failed with
+// AuthenticationFailed: the host reported itself unhealthy and the queue output
+// returned 500. Declaring the setting ourselves never converges, and ignore_changes
+// keeps the bad value. Upstream: hashicorp/terraform-provider-azurerm#29693, #30732
+// and #33211, all open as of v5.16.0. Do not move this back to azurerm until those
+// are fixed.
+//
+// Here the app settings are exactly what siteConfig.appSettings says: a PUT of the
+// site replaces the whole list, so nothing else can add one.
+moved {
+  from = azurerm_function_app_flex_consumption.user_bot
+  to   = azapi_resource.user_bot_function_app
+}
 
-  // Must match azure-functions/user-bot/.nvmrc, which is what CI builds and tests with.
-  runtime_name    = "node"
-  runtime_version = "24"
-
-  // One instance, together with batchSize 1 in host.json, means users are processed one
-  // at a time. Microsoft Graph has no conditional write, so two invocations handling the
-  // same user at once could both reset the password; running serially is what stops it.
-  maximum_instance_count = 1
-  instance_memory_in_mb  = 512
-
-  storage_container_type            = "blobContainer"
-  storage_container_endpoint        = "${azurerm_storage_account.user_bot[0].primary_blob_endpoint}${azurerm_storage_container.user_bot_deployments[0].name}"
-  storage_authentication_type       = "UserAssignedIdentity"
-  storage_user_assigned_identity_id = azurerm_user_assigned_identity.user_bot[0].id
-
-  https_only                                     = true
-  webdeploy_publish_basic_authentication_enabled = false
+resource "azapi_resource" "user_bot_function_app" {
+  count     = local.user_bot_azure
+  type      = "Microsoft.Web/sites@2024-11-01"
+  name      = "hfla-user-bot"
+  parent_id = azurerm_resource_group.user_bot[0].id
+  location  = azurerm_resource_group.user_bot[0].location
+  tags      = local.azure_tags
 
   identity {
     type         = "UserAssigned"
     identity_ids = [azurerm_user_assigned_identity.user_bot[0].id]
   }
 
-  site_config {
-    application_insights_connection_string = azurerm_application_insights.user_bot[0].connection_string
+  body = {
+    kind = "functionapp,linux"
+    properties = {
+      serverFarmId = azurerm_service_plan.user_bot[0].id
+      httpsOnly    = true
+
+      siteConfig = {
+        minTlsVersion    = "1.2"
+        scmMinTlsVersion = "1.2"
+
+        appSettings = [
+          // The host's own storage, reached as the Function's identity rather than with
+          // a key. The queue functions use the same connection. There must be no plain
+          // AzureWebJobsStorage setting: see the comment above.
+          { name = "AzureWebJobsStorage__accountName", value = azurerm_storage_account.user_bot[0].name },
+          { name = "AzureWebJobsStorage__credential", value = "managedidentity" },
+          { name = "AzureWebJobsStorage__clientId", value = azurerm_user_assigned_identity.user_bot[0].client_id },
+
+          // Logs. The connection string identifies the Application Insights resource but
+          // cannot be used to send to it: local authentication is off there, and the
+          // authentication string makes the Functions host sign in as the identity.
+          // Hence nonsensitive(), which keeps the rest of this body readable in plans.
+          { name = "APPLICATIONINSIGHTS_CONNECTION_STRING", value = nonsensitive(azurerm_application_insights.user_bot[0].connection_string) },
+          { name = "APPLICATIONINSIGHTS_AUTHENTICATION_STRING", value = "ClientId=${azurerm_user_assigned_identity.user_bot[0].client_id};Authorization=AAD" },
+
+          // Read by src/index.ts: which identity to get Graph and Key Vault tokens as,
+          // and which vault holds graph-client-state.
+          { name = "AZURE_CLIENT_ID", value = azurerm_user_assigned_identity.user_bot[0].client_id },
+          { name = "KEY_VAULT_URL", value = azurerm_key_vault.user_bot[0].vault_uri },
+        ]
+      }
+
+      functionAppConfig = {
+        deployment = {
+          storage = {
+            type  = "blobContainer"
+            value = "${azurerm_storage_account.user_bot[0].primary_blob_endpoint}${azurerm_storage_container.user_bot_deployments[0].name}"
+            authentication = {
+              type                           = "UserAssignedIdentity"
+              userAssignedIdentityResourceId = azurerm_user_assigned_identity.user_bot[0].id
+            }
+          }
+        }
+
+        // Must match azure-functions/user-bot/.nvmrc, which is what CI builds and tests
+        // with.
+        runtime = {
+          name    = "node"
+          version = "24"
+        }
+
+        // One instance, together with batchSize 1 in host.json, means users are processed
+        // one at a time. Microsoft Graph has no conditional write, so two invocations
+        // handling the same user at once could both reset the password; running serially
+        // is what stops it.
+        scaleAndConcurrency = {
+          maximumInstanceCount = 1
+          instanceMemoryMB     = 512
+        }
+      }
+    }
   }
 
-  app_settings = {
-    // The host's own storage, reached as the Function's identity rather than with a key.
-    // The queue functions use the same connection.
-    "AzureWebJobsStorage__credential"      = "managedidentity"
-    "AzureWebJobsStorage__clientId"        = azurerm_user_assigned_identity.user_bot[0].client_id
-    "AzureWebJobsStorage__blobServiceUri"  = azurerm_storage_account.user_bot[0].primary_blob_endpoint
-    "AzureWebJobsStorage__queueServiceUri" = azurerm_storage_account.user_bot[0].primary_queue_endpoint
-
-    // Read by src/index.ts: which identity to get Graph and Key Vault tokens as, and
-    // which vault holds graph-client-state.
-    "AZURE_CLIENT_ID" = azurerm_user_assigned_identity.user_bot[0].client_id
-    "KEY_VAULT_URL"   = azurerm_key_vault.user_bot[0].vault_uri
-  }
-
-  tags = local.azure_tags
+  response_export_values = ["properties.defaultHostName"]
 
   // Without its storage roles the host cannot start, and the first deploy would fail.
   depends_on = [azurerm_role_assignment.user_bot_function]
+}
+
+// Basic (username and password) publishing stays off for both the deployment endpoint
+// and FTP: the deploy workflow signs in with its identity. These policies always exist
+// on a site, so they are updated rather than created, and are left alone on destroy.
+resource "azapi_update_resource" "user_bot_basic_publishing" {
+  for_each  = local.azure_enabled ? toset(["scm", "ftp"]) : toset([])
+  type      = "Microsoft.Web/sites/basicPublishingCredentialsPolicies@2024-11-01"
+  name      = each.key
+  parent_id = azapi_resource.user_bot_function_app[0].id
+
+  body = {
+    properties = {
+      allow = false
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -261,8 +330,12 @@ resource "azurerm_function_app_flex_consumption" "user_bot" {
 // ---------------------------------------------------------------------------
 
 resource "azurerm_role_assignment" "user_bot_function" {
-  for_each             = local.user_bot_function_roles
-  scope                = each.value.scope == "storage" ? azurerm_storage_account.user_bot[0].id : azurerm_key_vault.user_bot[0].id
+  for_each = local.user_bot_function_roles
+  scope = {
+    storage  = azurerm_storage_account.user_bot[0].id
+    vault    = azurerm_key_vault.user_bot[0].id
+    insights = azurerm_application_insights.user_bot[0].id
+  }[each.value.scope]
   role_definition_name = each.value.role
   principal_id         = azurerm_user_assigned_identity.user_bot[0].principal_id
   principal_type       = "ServicePrincipal"
@@ -271,7 +344,7 @@ resource "azurerm_role_assignment" "user_bot_function" {
 // Lets the deploy workflow publish code to this one Function App and nothing else.
 resource "azurerm_role_assignment" "user_bot_deploy" {
   count                = local.user_bot_azure
-  scope                = azurerm_function_app_flex_consumption.user_bot[0].id
+  scope                = azapi_resource.user_bot_function_app[0].id
   role_definition_name = "Website Contributor"
   principal_id         = azurerm_user_assigned_identity.user_bot_deploy[0].principal_id
   principal_type       = "ServicePrincipal"
@@ -301,7 +374,7 @@ resource "azuread_app_role_assignment" "user_bot_graph" {
 // #244's Graph subscription points at https://<this>/api/notifications.
 output "azure_user_bot_hostname" {
   description = "Hostname of the Azure user-bot Function App."
-  value       = one(azurerm_function_app_flex_consumption.user_bot[*].default_hostname)
+  value       = one(azapi_resource.user_bot_function_app[*].output.properties.defaultHostName)
 }
 
 // Set by hand as this repo's AZURE_CLIENT_ID_USER_BOT_DEPLOY Actions variable.
