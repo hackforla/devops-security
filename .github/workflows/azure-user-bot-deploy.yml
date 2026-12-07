@@ -1,0 +1,83 @@
+name: Deploy Azure user-bot Function
+
+# Ships the Azure user-bot Function's code. Terraform (terraform/azure-user-bot.tf) owns
+# everything else about the Function App -- runtime, identity, storage -- and deploys no
+# code, so this workflow and terraform-apply.yaml never overwrite each other.
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'azure-functions/user-bot/**'
+      # Imported by azure-functions/user-bot/src/shared.ts.
+      - 'lambda/user-bot/src/password.ts'
+      - 'lambda/user-bot/src/logger.ts'
+      - 'lambda/user-bot/src/senders/types.ts'
+      - 'lambda/user-bot/src/senders/stub.ts'
+      - '.github/workflows/azure-user-bot-deploy.yml'
+  # Recovery path: redeploy without a new commit, e.g. after a failed run, or the first
+  # deploy after Terraform creates the Function App. The deploy identity only trusts
+  # refs/heads/main, so dispatching from any other branch fails at login rather than
+  # deploying unreviewed code.
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+# Two merges close together must not deploy over each other out of order.
+concurrency:
+  group: azure-user-bot-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Build and deploy
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: azure-functions/user-bot
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: Set up Node
+        uses: actions/setup-node@v7
+        with:
+          node-version-file: azure-functions/user-bot/.nvmrc
+          cache: npm
+          cache-dependency-path: azure-functions/user-bot/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      # Run again here so that exactly what ships has passed.
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Unit tests
+        run: npm test
+
+      # esbuild bundles every dependency into dist/index.js, so the package holds no
+      # node_modules and needs no build on the Azure side.
+      - name: Build and package
+        run: npm run package
+
+      # AZURE_CLIENT_ID_USER_BOT_DEPLOY is set by hand from Terraform's
+      # azure_user_bot_deploy_client_id output. The other two are shared with the
+      # Terraform workflows.
+      - name: Log in to Azure
+        uses: azure/login@v3
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID_USER_BOT_DEPLOY }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Deploy
+        uses: Azure/functions-action@v1
+        with:
+          app-name: hfla-user-bot
+          package: azure-functions/user-bot/deploy
+          sku: flexconsumption
+          remote-build: false

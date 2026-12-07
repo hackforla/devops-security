@@ -1,0 +1,53 @@
+name: Test Azure user-bot Function
+
+# Runs only when the Function's code, the Lambda files it imports, or this workflow
+# change. Terraform changes go through terraform-plan.yaml instead.
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'azure-functions/user-bot/**'
+      # Imported by azure-functions/user-bot/src/shared.ts.
+      - 'lambda/user-bot/src/password.ts'
+      - 'lambda/user-bot/src/logger.ts'
+      - 'lambda/user-bot/src/senders/types.ts'
+      - 'lambda/user-bot/src/senders/stub.ts'
+      - '.github/workflows/azure-user-bot-test.yml'
+
+# No Azure credentials: the tests fake every Graph, Key Vault and Slack call.
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Typecheck, test and build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: azure-functions/user-bot
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      # Same Node major as runtime_version in terraform/azure-user-bot.tf.
+      - name: Set up Node
+        uses: actions/setup-node@v7
+        with:
+          node-version-file: azure-functions/user-bot/.nvmrc
+          cache: npm
+          cache-dependency-path: azure-functions/user-bot/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Unit tests
+        run: npm test
+
+      # Proves the package that azure-user-bot-deploy.yml ships still builds.
+      - name: Build and package
+        run: npm run package
