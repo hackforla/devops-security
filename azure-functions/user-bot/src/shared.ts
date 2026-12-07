@@ -10,3 +10,4 @@ export { generatePassword } from "../../../lambda/user-bot/src/password";
 export type { LogFields, Logger } from "../../../lambda/user-bot/src/logger";
 export type { DirectMessage, MessageSender } from "../../../lambda/user-bot/src/senders/types";
 export { StubMessageSender } from "../../../lambda/user-bot/src/senders/stub";
+export { SlackMessageSender, SlackSendError } from "../../../lambda/user-bot/src/senders/slack";

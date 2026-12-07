@@ -49,6 +49,8 @@ read -rs SLACK_TOKEN && MSYS_NO_PATHCONV=1 aws ssm put-parameter --region us-eas
 
 `MSYS_NO_PATHCONV=1` only matters in Git Bash on Windows, which would otherwise rewrite `/user-bot/...` into a Windows path.
 
+**The Azure user-bot holds a second copy of this token**, in its Key Vault as `slack-bot-token` (both bots post as this one Slack app). Rotate the two together. [`azure-functions/user-bot/README.md`](../../azure-functions/user-bot/README.md#the-slack-token) has the command that copies it across.
+
 The function keeps the token for the life of an execution environment, so a rotated token is picked up as environments are recycled. To pick it up at once, redeploy: run **Deploy user-bot Lambda** from the Actions tab.
 
 If the token is missing, unreadable, or still the placeholder (anything not starting `xoxb-`), every user the bot would act on is **refused**:
