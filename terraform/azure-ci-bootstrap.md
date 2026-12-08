@@ -50,12 +50,16 @@ Permissions:
 
 | Identity | Azure roles (subscription scope) | Microsoft Graph application permissions |
 |---|---|---|
-| plan | Reader | `Application.Read.All` |
-| apply | Contributor, Role Based Access Control Administrator | `AppRoleAssignment.ReadWrite.All`, `Application.Read.All` |
+| plan | Reader | `Application.Read.All`, `User.Read.All`, `Group.Read.All` |
+| apply | Contributor, Role Based Access Control Administrator | `AppRoleAssignment.ReadWrite.All`, `Application.Read.All`, `User.ReadWrite.All`, `Group.ReadWrite.All` |
 
 Apply needs `AppRoleAssignment.ReadWrite.All` to give incubator's identities their own Graph permissions.
 It also lets apply grant any Graph permission, including to itself. That was accepted, on the same footing
 as the AWS apply role's `AdministratorAccess`.
+
+The user and group permissions were added for `azure-users.tf`
+([#242](https://github.com/hackforla/devops-security/issues/242)): apply creates team members' Entra
+accounts and the two groups that give them Azure access, and plan reads them back to refresh state.
 
 ## How to recreate it
 
@@ -111,6 +115,10 @@ grant() {
 grant apply AppRoleAssignment.ReadWrite.All
 grant apply Application.Read.All
 grant plan  Application.Read.All
+grant apply User.ReadWrite.All
+grant apply Group.ReadWrite.All
+grant plan  User.Read.All
+grant plan  Group.Read.All
 
 # Repository variables
 gh variable set AZURE_TENANT_ID       -R hackforla/devops-security --body "$TENANT"
@@ -137,6 +145,10 @@ for w in plan apply; do
   az role assignment list --assignee $P --all --query '[].roleDefinitionName' -o tsv
   # 9a5d68dd-52b0-4cc2-bd40-abcf44ac3a30 = Application.Read.All
   # 06b708a9-e830-4db3-a914-8e69da51d44f = AppRoleAssignment.ReadWrite.All
+  # 741f803b-c850-494e-b5df-cde7c675a1ca = User.ReadWrite.All
+  # 62a82d76-70ea-41e2-9197-370581804d09 = Group.ReadWrite.All
+  # df021288-bdef-4463-88db-98f22de89214 = User.Read.All
+  # 5b567255-7703-4780-807c-7be8301ae99b = Group.Read.All
   az rest --method get --url "https://graph.microsoft.com/v1.0/servicePrincipals/$P/appRoleAssignments" --query 'value[].appRoleId' -o tsv
 done
 ```

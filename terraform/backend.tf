@@ -26,6 +26,11 @@ terraform {
       source  = "hashicorp/azuread"
       version = "~> 3.10.0"
     }
+    // The initial password of each Entra user; see modules/azure-users.
+    random = {
+      source  = "hashicorp/random"
+      version = "~> 3.9.0"
+    }
     // Only for flexible federated identity credentials, which azurerm cannot create yet.
     azapi = {
       source  = "Azure/azapi"
