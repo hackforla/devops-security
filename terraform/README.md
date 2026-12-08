@@ -58,6 +58,7 @@ Terraform directory structure
 |------|--------|---------|
 | <a name="module_aws_custom_policies"></a> [aws\_custom\_policies](#module\_aws\_custom\_policies) | ./modules/aws-policies | n/a |
 | <a name="module_azure_user_ale210"></a> [azure\_user\_ale210](#module\_azure\_user\_ale210) | ./modules/azure-users | n/a |
+| <a name="module_azure_user_egcuriel"></a> [azure\_user\_egcuriel](#module\_azure\_user\_egcuriel) | ./modules/azure-users | n/a |
 | <a name="module_azure_user_testazureuser"></a> [azure\_user\_testazureuser](#module\_azure\_user\_testazureuser) | ./modules/azure-users | n/a |
 | <a name="module_iam_oidc_gha_incubator"></a> [iam\_oidc\_gha\_incubator](#module\_iam\_oidc\_gha\_incubator) | ./modules/aws-gha-oidc-providers | n/a |
 | <a name="module_iam_read_only_group"></a> [iam\_read\_only\_group](#module\_iam\_read\_only\_group) | ./modules/aws-groups | n/a |

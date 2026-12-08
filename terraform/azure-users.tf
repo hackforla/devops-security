@@ -1,4 +1,4 @@
-// Entra member accounts for team members, and the two groups that give them Azure access.
+// Entra member accounts for team members, and the groups that give them Azure access.
 // The Azure counterpart of aws-users.tf and aws-groups.tf. See
 // modules/azure-users/README.md and hackforla/devops-security#242.
 //
@@ -21,7 +21,12 @@
 // e.g. hackforla/incubator's transfer-secrets-to-key-vault script at a cutover (comment
 // on #242, 2026-12-02).
 //
-// Neither group can be assigned Entra directory roles (assignable_to_role defaults to
+// Project groups give access to one project only. They are created here with no
+// subscription roles, and the project grants them a role on its own resource group in
+// hackforla/incubator (modules/azure-project's role_assignments), which refers to the
+// group by object ID. If a project group is ever recreated, update that ID there.
+//
+// No group can be assigned Entra directory roles (assignable_to_role defaults to
 // false). That keeps the Azure user-bot's User Administrator role able to manage their
 // members, and keeps directory roles out of Terraform.
 locals {
@@ -33,6 +38,11 @@ locals {
     "azure-read-only-group" = {
       description = "Reader and Key Vault Secrets User on the subscription. The Azure counterpart of the AWS read-only-group. Managed by hackforla/devops-security."
       roles       = ["Reader", "Key Vault Secrets User"]
+    }
+    // hackforla/devops-security#249.
+    "azure-people-depot-developers" = {
+      description = "People Depot developers. Website Contributor on the people-depot resource group, granted in hackforla/incubator (projects/people-depot). Managed by hackforla/devops-security."
+      roles       = []
     }
   } : {}
 
@@ -81,4 +91,14 @@ module "azure_user_testazureuser" {
 
   github_handle = "testazureuser"
   groups        = { "azure-read-only-group" = azuread_group.azure_user["azure-read-only-group"].object_id }
+}
+
+// People Depot developer (#249). Azure only, no AWS user.
+module "azure_user_egcuriel" {
+  source = "./modules/azure-users"
+  count  = local.azure_enabled ? 1 : 0
+
+  github_handle = "egcuriel"
+  slack_id      = "U0B4LNXLJCW"
+  groups        = { "azure-people-depot-developers" = azuread_group.azure_user["azure-people-depot-developers"].object_id }
 }
